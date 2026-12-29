@@ -1,0 +1,1 @@
+python-docx opens docx/parts/../templates/...; on a Mac the parts folder has to exist for that.

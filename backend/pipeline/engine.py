@@ -53,7 +53,7 @@ def _run_word(src, pdf, prefix):
     stage = tempfile.mkdtemp(prefix='job_', dir=_word_stage())
     try:
         inside = os.path.join(stage, 'in.docx')
-        shutil.copyfile(src, inside)
+        _rewrite(src, inside, _swap_missing_fonts)
         out = os.path.join(stage, 'out.pdf') if pdf else ''
         try:
             r = subprocess.run(['/usr/bin/osascript', '-', inside, out, prefix], input=_SCRIPT, capture_output=True, text=True, timeout=BUSY + 30)
@@ -100,14 +100,14 @@ def _swap_missing_fonts(root):
             if new and family.lower() not in have:
                 fonts.set(attr, new)
 
-def _for_libreoffice(src, dst):
+def _rewrite(src, dst, *changes):
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zout:
         for item in zin.infolist():
             data = zin.read(item)
             if re.fullmatch('word/(document|styles|numbering|header\\d*|footer\\d*|footnotes)\\.xml', item.filename):
                 root = etree.fromstring(data)
-                _mirror_complex(root)
-                _swap_missing_fonts(root)
+                for change in changes:
+                    change(root)
                 data = etree.tostring(root, xml_declaration=True, encoding='UTF-8', standalone=True)
             zout.writestr(item, data)
 _profile = None
@@ -128,7 +128,7 @@ def _run_libreoffice(src, pdf):
     stage = tempfile.mkdtemp(prefix='docpilot_lo_job_')
     try:
         inside = os.path.join(stage, 'in.docx')
-        _for_libreoffice(src, inside)
+        _rewrite(src, inside, _mirror_complex, _swap_missing_fonts)
         try:
             r = subprocess.run([exe, '-env:UserInstallation=' + _lo_profile(), '--headless', '--norestore', '--convert-to', _FILTER, '--outdir', stage, inside], capture_output=True, text=True, errors='replace', timeout=BUSY)
         except subprocess.TimeoutExpired:

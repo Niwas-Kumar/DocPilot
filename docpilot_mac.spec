@@ -24,7 +24,8 @@ hiddenimports += ['backend.mac', 'backend.mac_update', 'backend.mac_selftest',
 a = Analysis(
     ['desktop_launcher.py'],
     pathex=['.'],
-    datas=[('assets', 'assets'), ('frontend/dist', 'frontend/dist')],
+    datas=[('assets', 'assets'), ('frontend/dist', 'frontend/dist'),
+           ('mac/docx_parts_folder.txt', 'docx/parts')],
     hiddenimports=hiddenimports,
     excludes=['matplotlib', 'numpy.testing', 'PIL.ImageQt', 'win32com', 'pythoncom', 'winreg'],
 )

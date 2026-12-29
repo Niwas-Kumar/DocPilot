@@ -232,6 +232,8 @@ class JobManager:
             if job.cancelled:
                 raise InterruptedError('stopped')
             mod = _pipeline(cat['pipeline'])
+            if mac.IS_MAC and engine_used(cat['pipeline']) == 'libreoffice':
+                mac.fetch_libreoffice(lambda pct: progress(f'Downloading LibreOffice, once only ({pct}%)', 14))
             kwargs = {'variant': cat['variant'], 'progress': progress, 'cancelled': lambda: job.cancelled}
             extras = {'start_page': job.start_page, 'end_page': job.end_page, 'second_path': second_path, 'cover_date': job.cover.get('date'), 'cover_index': job.cover.get('index'), 'cover_shorts': job.cover.get('shorts'), 'cover_qr': job.cover.get('qr'), 'cover_index2': job.cover.get('index2'), 'details': job.details, 'section_ids': job.section_ids}
             import inspect
@@ -247,7 +249,7 @@ class JobManager:
             else:
                 out = result
             if mac.IS_MAC and engine_used(cat['pipeline']) == 'libreoffice':
-                job.notes.append('Laid out with LibreOffice because Microsoft Word is not on this Mac: page breaks can differ from the Windows app.')
+                job.notes.append('Laid out with LibreOffice because Microsoft Word is not on this Mac: page breaks, and start / end page numbers you typed, can be off by a page. Install Word for the same result as on Windows.')
             job.output_path = out
             job.status = 'done'
             job.stage = 'Completed'

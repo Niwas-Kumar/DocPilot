@@ -57,3 +57,8 @@ tools/file_version.txt
 /assets/hindi_ca/
 /assets/template/
 /assets/templates/
+
+# Mac build (tools/build_mac.py)
+/dist_mac/
+/build_mac/
+/assets/private.json

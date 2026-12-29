@@ -30,6 +30,7 @@ import webbrowser
 from backend.version import LABEL as VERSION
 
 DEFAULT_PORT = 8930
+IS_MAC = sys.platform == "darwin"
 
 BG = "#0e1116"
 FG = "#ffffff"
@@ -74,7 +75,27 @@ class _Ring:
         return "".join(self._buf).strip().splitlines()[-lines:]
 
 
+class _MacLog(_Ring):
+    """On a Mac the output also goes to ~/Library/Logs/DocPilot/app.log."""
+
+    def __init__(self):
+        super().__init__()
+        folder = os.path.expanduser("~/Library/Logs/DocPilot")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "app.log")
+        if os.path.isfile(path) and os.path.getsize(path) > 5_000_000:
+            os.replace(path, path + ".1")
+        self._file = open(path, "a", encoding="utf-8", buffering=1)
+
+    def write(self, text):
+        self._file.write(text)
+        return super().write(text)
+
+
 def _install_stdio():
+    if IS_MAC and getattr(sys, "frozen", False):
+        sys.stdout = sys.stderr = ring = _MacLog()
+        return ring
     ring = _Ring()
     if sys.stdout is None:
         sys.stdout = ring
@@ -133,11 +154,63 @@ def _claim_mutex():
     Windows drops the mutex while the app is still running.
     """
     global _mutex_handle
+    if IS_MAC:
+        import fcntl
+        os.makedirs(os.path.dirname(RUNNING_FILE), exist_ok=True)
+        _mutex_handle = open(os.path.join(os.path.dirname(RUNNING_FILE), "lock"), "w")
+        try:
+            fcntl.flock(_mutex_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
     try:
-        _mutex_handle = ctypes.windll.kernel32.CreateMutexW(None, False,
-                                                            APP_MUTEX)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        _mutex_handle = k32.CreateMutexW(None, False, APP_MUTEX)
+        return ctypes.get_last_error() != 183          # ERROR_ALREADY_EXISTS
     except Exception:
         _mutex_handle = None
+        return True
+
+
+# Which port the running DocPilot serves, for a second launch to open.
+RUNNING_FILE = (os.path.expanduser("~/Library/Application Support/DocPilot/running.json")
+                if IS_MAC else
+                os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                             "DocPilot", "running.json"))
+
+
+def _note_running(port):
+    try:
+        import json
+        os.makedirs(os.path.dirname(RUNNING_FILE), exist_ok=True)
+        with open(RUNNING_FILE, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "port": port}, f)
+    except OSError:
+        pass
+
+
+def _open_running_copy():
+    """DocPilot is already open: show ITS page instead of starting a second
+    server. Two copies broke the in-app update (2026-11-16): the Update button
+    closes only its own copy, and Setup then found the other one running."""
+    import json
+    deadline = time.time() + 25                 # the first copy may still be starting
+    while time.time() < deadline:
+        try:
+            with open(RUNNING_FILE, encoding="utf-8") as f:
+                port = int(json.load(f)["port"])
+            if _port_open(port):
+                webbrowser.open("http://127.0.0.1:%d/" % port)
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        time.sleep(0.5)
+    try:
+        import tkinter.messagebox as mb
+        mb.showinfo("DocPilot", "DocPilot is already open - use its window in the taskbar.")
+    except Exception:
+        pass
 
 
 def _enable_dpi_awareness():
@@ -225,7 +298,7 @@ class Window:
         # negative size = pixels, so the layout stays predictable instead of
         # depending on Tk's own point-to-pixel guess
         def px(n):
-            return tkfont.Font(family="Segoe UI", size=-int(round(n * scale)))
+            return tkfont.Font(family="Helvetica Neue" if IS_MAC else "Segoe UI", size=-int(round(n * scale)))
 
         self.f_title = px(26)
         self.f_title.configure(weight="bold")
@@ -233,7 +306,7 @@ class Window:
         self.f_btn = px(17)
         self.f_btn.configure(weight="bold")
         self.f_small = px(13)
-        self.f_mono = tkfont.Font(family="Consolas",
+        self.f_mono = tkfont.Font(family="Menlo" if IS_MAC else "Consolas",
                                   size=-int(round(14 * scale)))
 
         self.c = tk.Canvas(self.root, width=self.pw, height=self.ph, bg=BG,
@@ -244,6 +317,8 @@ class Window:
 
         _dark_titlebar(self.root)
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
+        if IS_MAC:                               # Cmd-Q and the Dock's Quit
+            self.root.createcommand("::tk::mac::Quit", self.quit)
         self.draw()
 
     # ---------------------------------------------------------------- paint
@@ -391,8 +466,13 @@ def _console_main(port):
 
 
 def main():
+    if "--selftest" in sys.argv:
+        from backend.mac_selftest import run
+        sys.exit(run(sys.argv[sys.argv.index("--selftest") + 1:]))
     ring = _install_stdio()
-    _claim_mutex()
+    if not _claim_mutex():
+        _open_running_copy()
+        return
 
     root = _app_root()
     os.chdir(root)
@@ -400,6 +480,7 @@ def main():
         sys.path.insert(0, root)
 
     port = _free_port()
+    _note_running(port)
 
     if "--console" in sys.argv or os.environ.get("DOCPILOT_CONSOLE") == "1":
         _console_main(port)

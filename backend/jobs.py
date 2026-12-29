@@ -1,5 +1,3 @@
-# -*- coding: utf-8 -*-
-"""In-memory job queue with a single worker (Word COM must be serialized)."""
 import os
 import shutil
 import threading
@@ -7,66 +5,77 @@ import time
 import traceback
 import uuid
 from queue import Queue, Empty
-
+from . import mac, usage_log
 from .categories import get_category
 from .drive import download_docx, DriveError
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-WORK = os.path.join(ROOT, "work", "jobs")
-
+WORK = os.path.join(mac.work_root(ROOT), 'jobs')
+WEEKLY_CATEGORIES = ('weekly_mains_english', 'weekly_mains_offline', 'weekly_mains_hindi', 'weekly_mains_offline_hindi')
 
 def _pipeline(name):
-    """Imported lazily so one broken pipeline cannot take the server down."""
     from .pipeline import daily_ca
-    if name == "daily_ca":
+    if name == 'daily_ca':
         return daily_ca
-    if name == "daily_ca_hindi":
+    if name == 'daily_ca_hindi':
         from .pipeline import daily_ca_hindi
         return daily_ca_hindi
-    if name == "daily_ca_xylem":
+    if name == 'daily_ca_xylem':
         from .pipeline import daily_ca_xylem
         return daily_ca_xylem
-    if name == "prelims_ab":
+    if name == 'prelims_ab':
         from .pipeline import prelims_ab
         return prelims_ab
-    if name == "prelims_qb":
+    if name == 'prelims_qb':
         from .pipeline import prelims_qb
         return prelims_qb
-    if name == "mains_ab":
+    if name == 'mains_ab':
         from .pipeline import mains_ab
         return mains_ab
-    if name == "dea_english":
+    if name == 'mains_ab_english':
+        from .pipeline import mains_ab_english
+        return mains_ab_english
+    if name == 'mains_qb':
+        from .pipeline import mains_qb
+        return mains_qb
+    if name == 'weekly_mains':
+        from .pipeline import weekly_mains
+        return weekly_mains
+    if name == 'dea_english':
         from .pipeline import dea_english
         return dea_english
-    if name == "dea_hindi":
+    if name == 'dea_hindi':
         from .pipeline import dea_hindi
         return dea_hindi
-    if name == "combo_english":
+    if name == 'combo_english':
         from .pipeline import combo_english
         return combo_english
-    if name == "combo_hindi":
+    if name == 'combo_hindi':
         from .pipeline import combo_hindi
         return combo_hindi
-    raise ValueError(f"Unknown pipeline: {name}")
+    raise ValueError(f'Unknown pipeline: {name}')
 
+def engine_used(pipeline):
+    from .pipeline import engine
+    return None if pipeline == 'weekly_mains' else engine.name()
 
 class Job:
-    def __init__(self, category_id, source_kind, source, display_name,
-                 start_page=None, end_page=None, source2=None, display_name2=None,
-                 cover=None, details=None):
+
+    def __init__(self, category_id, source_kind, source, display_name, start_page=None, end_page=None, source2=None, display_name2=None, cover=None, details=None, tab=None, section_ids=None):
         self.id = uuid.uuid4().hex[:12]
+        self.tab = tab
+        self.section_ids = section_ids
         self.category_id = category_id
-        self.source_kind = source_kind        # 'upload' | 'link'
-        self.source = source                  # local path | url
-        self.source2 = source2                # second file (bilingual)
+        self.source_kind = source_kind
+        self.source = source
+        self.source2 = source2
         self.display_name = display_name
         self.display_name2 = display_name2
         self.start_page = start_page
         self.end_page = end_page
-        self.cover = cover or {}              # {'date','index','shorts','qr','index2'} strings
-        self.details = details or {}          # Test Series: {'series','type','subject','code','marks','time','year'}
-        self.status = "queued"                # queued|running|done|error|stopped
-        self.stage = "Waiting in queue"
+        self.cover = cover or {}
+        self.details = details or {}
+        self.status = 'queued'
+        self.stage = 'Waiting in queue'
         self.progress = 0
         self.error = None
         self.notes = []
@@ -84,13 +93,9 @@ class Job:
         return self._cancel.is_set()
 
     def companion(self, ext):
-        """The job's other deliverable: pipelines save both formats beside
-        each other under the same stem (PDF categories add a .docx, the Test
-        Series ones add a .pdf). Returns None when it is the main output or
-        was not produced."""
         if not self.output_path:
             return None
-        ext = ext if ext.startswith(".") else "." + ext
+        ext = ext if ext.startswith('.') else '.' + ext
         if self.output_path.lower().endswith(ext):
             return None
         candidate = os.path.splitext(self.output_path)[0] + ext
@@ -98,36 +103,41 @@ class Job:
 
     @property
     def companion_docx(self):
-        return self.companion(".docx")
+        return self.companion('.docx')
 
     @property
     def companion_pdf(self):
-        return self.companion(".pdf")
+        return self.companion('.pdf')
+
+    def _weekly_stem(self):
+        if self.category_id not in WEEKLY_CATEGORIES or not self.output_path:
+            return None
+        for suffix in ('_Answers.pdf', '_Questions.pdf', '_Series.zip'):
+            if self.output_path.endswith(suffix):
+                return self.output_path.removesuffix(suffix)
+        return self.output_path
+
+    @property
+    def writing_pdf(self):
+        stem = self._weekly_stem()
+        if stem is None:
+            return None
+        path = stem + '_Questions.pdf'
+        return path if path != self.output_path and os.path.isfile(path) else None
+
+    @property
+    def format_report(self):
+        stem = self._weekly_stem()
+        if stem is None:
+            return None
+        path = stem + '_FormatCheck.json'
+        return path if os.path.isfile(path) else None
 
     def to_dict(self):
-        return {
-            "id": self.id,
-            "category_id": self.category_id,
-            "source_kind": self.source_kind,
-            "display_name": self.display_name,
-            "status": self.status,
-            "stage": self.stage,
-            "progress": self.progress,
-            "error": self.error,
-            "notes": self.notes,
-            "output_name": os.path.basename(self.output_path) if self.output_path else None,
-            "docx_name": os.path.basename(self.companion_docx) if self.companion_docx else None,
-            "pdf_name": os.path.basename(self.companion_pdf) if self.companion_pdf else None,
-            "display_name2": self.display_name2,
-            "start_page": self.start_page,
-            "end_page": self.end_page,
-            "created": self.created,
-            "started": self.started,
-            "finished": self.finished,
-        }
-
+        return {'id': self.id, 'category_id': self.category_id, 'source_kind': self.source_kind, 'display_name': self.display_name, 'status': self.status, 'stage': self.stage, 'progress': self.progress, 'error': self.error, 'notes': self.notes, 'output_name': os.path.basename(self.output_path) if self.output_path else None, 'docx_name': os.path.basename(self.companion_docx) if self.companion_docx else None, 'pdf_name': os.path.basename(self.companion_pdf) if self.companion_pdf else None, 'writing_pdf_name': os.path.basename(self.writing_pdf) if self.writing_pdf else None, 'format_report_name': os.path.basename(self.format_report) if self.format_report else None, 'display_name2': self.display_name2, 'tab': self.tab['name'] if self.tab else None, 'start_page': self.start_page, 'end_page': self.end_page, 'created': self.created, 'started': self.started, 'finished': self.finished}
 
 class JobManager:
+
     def __init__(self):
         self.jobs: dict[str, Job] = {}
         self.order: list[str] = []
@@ -145,11 +155,11 @@ class JobManager:
 
     def stop(self, job_id):
         job = self.jobs.get(job_id)
-        if job and job.status in ("queued", "running"):
+        if job and job.status in ('queued', 'running'):
             job.cancel()
-            if job.status == "queued":
-                job.status = "stopped"
-                job.stage = "Stopped before start"
+            if job.status == 'queued':
+                job.status = 'stopped'
+                job.stage = 'Stopped before start'
             return True
         return False
 
@@ -157,7 +167,7 @@ class JobManager:
         job = self.jobs.get(job_id)
         if not job:
             return False
-        if job.status == "running":
+        if job.status == 'running':
             return False
         with self.lock:
             self.jobs.pop(job_id, None)
@@ -170,8 +180,6 @@ class JobManager:
         with self.lock:
             return [self.jobs[i].to_dict() for i in self.order if i in self.jobs]
 
-    # ------------------------------------------------------------ worker
-
     def _run(self):
         while True:
             try:
@@ -179,15 +187,15 @@ class JobManager:
             except Empty:
                 continue
             job = self.jobs.get(jid)
-            if job is None or job.status != "queued":
+            if job is None or job.status != 'queued':
                 continue
             if job.cancelled:
-                job.status = "stopped"
+                job.status = 'stopped'
                 continue
             self._process(job)
 
     def _process(self, job: Job):
-        job.status = "running"
+        job.status = 'running'
         job.started = time.time()
         workdir = os.path.join(WORK, job.id)
         os.makedirs(workdir, exist_ok=True)
@@ -195,96 +203,68 @@ class JobManager:
         def progress(stage, pct):
             job.stage = stage
             job.progress = pct
-            if stage.startswith(("Cover page added", "No cover page",
-                                 "Cover added to the PDF only")):
+            if stage.startswith(('Cover page added', 'No cover page', 'Cover added to the PDF only')):
                 if stage not in job.notes:
                     job.notes.append(stage)
-
         try:
             cat = get_category(job.category_id)
             if cat is None:
-                raise ValueError("Unknown category")
-            if not cat["ready"]:
-                raise ValueError("This category's template is not configured yet - "
-                                 "share a sample input & output pair to enable it.")
-
-            # 1) acquire input(s)
-            if job.source_kind == "link":
-                progress("Downloading from Google Drive", 8)
-                input_path = download_docx(job.source, workdir, cancelled=lambda: job.cancelled)
-                if job.display_name in (None, "", "link"):
+                raise ValueError('Unknown category')
+            if not cat['ready']:
+                raise ValueError("This category's template is not configured yet - share a sample input & output pair to enable it.")
+            if job.source_kind == 'link':
+                progress('Downloading from Google Drive', 8)
+                input_path = download_docx(job.source, workdir, cancelled=lambda: job.cancelled, progress=progress, tab=job.tab)
+                if job.display_name in (None, '', 'link'):
                     job.display_name = os.path.basename(input_path)
             else:
                 input_path = job.source
-
             second_path = None
-            if cat.get("files", 1) == 2:
+            if cat.get('files', 1) == 2:
                 if not job.source2:
-                    slots = cat.get("slots") or ["English paper", "Hindi paper"]
-                    raise ValueError(f"This category needs two files "
-                                     f"({slots[0]} and {slots[1]}).")
-                if job.source_kind == "link":
-                    progress("Downloading second file", 12)
-                    second_path = download_docx(job.source2, workdir,
-                                                cancelled=lambda: job.cancelled)
+                    slots = cat.get('slots') or ['English paper', 'Hindi paper']
+                    raise ValueError(f'This category needs two files ({slots[0]} and {slots[1]}).')
+                if job.source_kind == 'link':
+                    progress('Downloading second file', 12)
+                    second_path = download_docx(job.source2, workdir, cancelled=lambda: job.cancelled, progress=progress)
                 else:
                     second_path = job.source2
             if job.cancelled:
-                raise InterruptedError("stopped")
-
-            # 2) run the category pipeline.
-            # Daily CA (English) is frozen and its process() takes no page or
-            # second-file arguments, so only pass what each pipeline accepts.
-            mod = _pipeline(cat["pipeline"])
-            kwargs = {
-                "variant": cat["variant"],
-                "progress": progress,
-                "cancelled": lambda: job.cancelled,
-            }
-            extras = {
-                "start_page": job.start_page,
-                "end_page": job.end_page,
-                "second_path": second_path,
-                "cover_date": job.cover.get("date"),
-                "cover_index": job.cover.get("index"),
-                "cover_shorts": job.cover.get("shorts"),
-                "cover_qr": job.cover.get("qr"),
-                "cover_index2": job.cover.get("index2"),
-                "details": job.details,
-            }
+                raise InterruptedError('stopped')
+            mod = _pipeline(cat['pipeline'])
+            kwargs = {'variant': cat['variant'], 'progress': progress, 'cancelled': lambda: job.cancelled}
+            extras = {'start_page': job.start_page, 'end_page': job.end_page, 'second_path': second_path, 'cover_date': job.cover.get('date'), 'cover_index': job.cover.get('index'), 'cover_shorts': job.cover.get('shorts'), 'cover_qr': job.cover.get('qr'), 'cover_index2': job.cover.get('index2'), 'details': job.details, 'section_ids': job.section_ids}
             import inspect
             sig = inspect.signature(mod.process)
-            takes_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD
-                               for p in sig.parameters.values())
+            takes_kwargs = any((p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()))
             for key, value in extras.items():
                 if takes_kwargs or key in sig.parameters:
                     kwargs[key] = value
-
             result = mod.process(input_path, workdir, **kwargs)
-            # Daily CA (English) returns just a path; the newer ones add notes
             if isinstance(result, tuple):
                 out, notes = result
                 job.notes = list(notes or [])
             else:
                 out = result
+            if mac.IS_MAC and engine_used(cat['pipeline']) == 'libreoffice':
+                job.notes.append('Laid out with LibreOffice because Microsoft Word is not on this Mac: page breaks can differ from the Windows app.')
             job.output_path = out
-            job.status = "done"
-            job.stage = "Completed"
+            job.status = 'done'
+            job.stage = 'Completed'
             job.progress = 100
         except InterruptedError:
-            job.status = "stopped"
-            job.stage = "Stopped"
+            job.status = 'stopped'
+            job.stage = 'Stopped'
         except DriveError as e:
-            job.status = "error"
+            job.status = 'error'
             job.error = str(e)
-            job.stage = "Failed"
+            job.stage = 'Failed'
         except Exception as e:
             traceback.print_exc()
-            job.status = "error"
-            job.error = f"{type(e).__name__}: {e}"
-            job.stage = "Failed"
+            job.status = 'error'
+            job.error = f'{type(e).__name__}: {e}'
+            job.stage = 'Failed'
         finally:
             job.finished = time.time()
-
-
+            usage_log.record(job)
 manager = JobManager()

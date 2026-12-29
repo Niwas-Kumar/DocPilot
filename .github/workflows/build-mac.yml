@@ -1,0 +1,104 @@
+# Builds DocPilot for macOS (the Windows installer is built locally with
+# tools/build_installer.py). Started by tools/build_mac.py, which pushes the
+# current code to the mac-build branch. The build holds NO PW artwork, Word
+# templates or usage-log address; tools/package_mac.py adds them afterwards.
+name: Build Mac app
+
+on:
+  push:
+    branches: [mac-build]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: apple, runner: macos-15}
+          - {arch: intel, runner: macos-15-intel}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: mac/requirements.txt
+      - run: python -m pip install -r mac/requirements.txt
+      - name: Icon
+        run: |
+          mkdir -p build_mac
+          python -c "from PIL import Image; Image.open('assets/icon/docpilot.png').convert('RGBA').resize((1024,1024), Image.LANCZOS).save('build_mac/docpilot.icns')"
+      - name: Build
+        run: python -m PyInstaller docpilot_mac.spec --noconfirm --clean --distpath dist_mac --workpath build_mac/work
+      - name: Pack (tar keeps permissions and links)
+        run: tar -czf DocPilot_mac.tar.gz -C dist_mac DocPilot.app && ls -lh DocPilot_mac.tar.gz
+
+      - name: Install it the way a person would
+        run: |
+          set -e
+          python tools/package_mac.py DocPilot_mac.tar.gz --test --out citest
+          ditto -x -k citest/*-TEST.zip citest/unzipped
+          DOCPILOT_UNATTENDED=1 "citest/unzipped/Install DocPilot.app/Contents/MacOS/Install DocPilot"
+          codesign --verify --deep --strict /Applications/DocPilot.app && echo "signature intact"
+
+      - name: Self-test of the installed app (downloads LibreOffice, as a Mac without Word does)
+        run: |
+          set -o pipefail
+          DOCPILOT_ENGINE=libreoffice /Applications/DocPilot.app/Contents/MacOS/DocPilot --selftest "$PWD/selftest" 2>&1 | tee selftest_report.txt
+
+      - name: Open the installed app
+        run: |
+          open /Applications/DocPilot.app
+          for i in $(seq 1 60); do curl -fs http://127.0.0.1:8930/api/update/status && ok=1 && break; sleep 2; done
+          cat ~/Library/Logs/DocPilot/app.log || true
+          test -n "${ok:-}"
+          curl -fs http://127.0.0.1:8930/ | grep -q "<title>"
+          curl -fs http://127.0.0.1:8930/api/categories | python -c "import json,sys; print(len(json.load(sys.stdin)), 'categories')"
+          screencapture -x screen.png || true
+
+      - name: In-app update (the app's own swap, against the running copy)
+        run: |
+          set -e
+          old=$(pgrep -f /Applications/DocPilot.app/Contents/MacOS/DocPilot | head -1)
+          python - "$old" <<'PY'
+          import glob, os, sys
+          from backend import mac_update as u
+          work = os.path.abspath("citest/update"); os.makedirs(work)
+          zip_path = os.path.abspath(glob.glob("citest/*-TEST.zip")[0])
+          u.bundle = lambda: "/Applications/DocPilot.app"
+          u.os.getpid = lambda: int(sys.argv[1])          # the running app, which quits next
+          copy = os.path.join(work, "update.zip")
+          os.link(zip_path, copy)
+          u.install(copy)
+          PY
+          kill "$old"
+          for i in $(seq 1 60); do grep -q "updated\|did not start\|could not" ~/Library/Logs/DocPilot/update.log && break; sleep 2; done
+          cat ~/Library/Logs/DocPilot/update.log
+          grep -q updated ~/Library/Logs/DocPilot/update.log
+          new=$(pgrep -f /Applications/DocPilot.app/Contents/MacOS/DocPilot | head -1)
+          echo "old pid $old, new pid $new"; test "$old" != "$new"
+
+      - name: Logs
+        if: failure()
+        run: cat ~/Library/Logs/DocPilot/*.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: DocPilot-mac-${{ matrix.arch }}
+          path: |
+            DocPilot_mac.tar.gz
+            selftest_report.txt
+            selftest/**/*.pdf
+            screen.png
+          retention-days: 14
+          compression-level: 0

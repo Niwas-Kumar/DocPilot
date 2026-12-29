@@ -1,0 +1,58 @@
+{
+ "template/btn_join_telegram.png": [
+  259,
+  64
+ ],
+ "template/btn_join_whatsapp.png": [
+  258,
+  64
+ ],
+ "template/header_logo_pw_onlyias.png": [
+  472,
+  115
+ ],
+ "template/watermark_page_background.jpeg": [
+  1699,
+  2199
+ ],
+ "template/promo/customer_service_icon.jpeg": [
+  140,
+  135
+ ],
+ "template/promo/promo_pyq32.jpeg": [
+  1600,
+  937
+ ],
+ "template/promo/promo_srijan.jpeg": [
+  1396,
+  685
+ ],
+ "template/promo/pw_webapp_line.png": [
+  1060,
+  145
+ ],
+ "hindi_ca/btn_pw_webapp.png": [
+  518,
+  151
+ ],
+ "hindi_ca/btn_telegram.png": [
+  496,
+  150
+ ],
+ "hindi_ca/btn_whatsapp.png": [
+  510,
+  150
+ ],
+ "hindi_ca/header_logo.png": [
+  525,
+  128
+ ],
+ "hindi_ca/topic_news_icon.png": [
+  121,
+  121
+ ],
+ "hindi_ca/watermark_center.png": [
+  2659,
+  738
+ ]
+}

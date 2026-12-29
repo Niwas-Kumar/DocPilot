@@ -44,6 +44,26 @@ def private_files():
     return out
 
 
+def blank_artwork():
+    """Plain grey pictures and pages in the sizes of the PW ones, so the build
+    can run whole jobs on a real Mac without the real artwork."""
+    import io
+    import fitz
+    from PIL import Image
+    out = {}
+    with open(os.path.join(ROOT, "mac", "test_artwork_sizes.json")) as fh:
+        for name, size in json.load(fh).items():
+            buf = io.BytesIO()
+            png = name.endswith(".png")
+            Image.new("RGBA" if png else "RGB", size, (200, 200, 200, 90) if png else (245, 245, 245)).save(
+                buf, "PNG" if png else "JPEG")
+            out[name] = buf.getvalue()
+    doc = fitz.open()
+    doc.new_page(width=612, height=792)
+    out["template/promo_last_page.pdf"] = doc.tobytes()
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("tar")
@@ -102,6 +122,9 @@ def main():
         for name, path in sorted(private.items()):
             with open(path, "rb") as fh:
                 put(f"{assets}/{name}", FILE, fh.read())
+        if args.test:                   # something added after the build, as in a real package
+            for name, data in blank_artwork().items():
+                put(f"{assets}/{name}", FILE, data)
         if private:
             put(assets + "/private.json", FILE, json.dumps({
                 "usage_log_url": version.USAGE_LOG_URL, "usage_log_key": version.USAGE_LOG_KEY,

@@ -157,12 +157,14 @@ def _blank_first_footers(path):
         parts = [(i, z.read(i)) for i in z.infolist()]
     data = {i.filename: d for i, d in parts}
     root = etree.fromstring(data['word/document.xml'])
-    touched = False
+    touched = has_footer = False
     for sect in root.iter(_w('sectPr')):
-        if any((f.get(_w('type')) == 'first' for f in sect.findall(_w('footerReference')))):
+        kinds = {f.get(_w('type')) for f in sect.findall(_w('footerReference'))}
+        if 'first' in kinds:
             break
+        has_footer = has_footer or 'default' in kinds
         title = sect.find(_w('titlePg'))
-        if title is None or title.get(_w('val')) in ('0', 'false', 'off'):
+        if not has_footer or title is None or title.get(_w('val')) in ('0', 'false', 'off'):
             continue
         ref = etree.Element(_w('footerReference'))
         ref.set(_w('type'), 'first')

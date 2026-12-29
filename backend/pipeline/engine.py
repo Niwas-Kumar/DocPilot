@@ -100,6 +100,86 @@ def _swap_missing_fonts(root):
             if new and family.lower() not in have:
                 fonts.set(attr, new)
 
+def _put_spacing(ppr, values):
+    el = ppr.find(_w('spacing'))
+    if el is None:
+        before = ('pStyle', 'keepNext', 'keepLines', 'pageBreakBefore', 'framePr', 'widowControl', 'numPr', 'suppressLineNumbers', 'pBdr', 'shd', 'tabs', 'suppressAutoHyphens', 'kinsoku', 'wordWrap', 'overflowPunct', 'topLinePunct', 'autoSpaceDE', 'autoSpaceDN', 'bidi', 'adjustRightInd', 'snapToGrid')
+        el = etree.Element(_w('spacing'))
+        ppr.insert(sum((1 for c in ppr if etree.QName(c).localname in before)), el)
+    for k, v in values.items():
+        el.set(k, v)
+
+def _table_spacing(docx_path):
+    with zipfile.ZipFile(docx_path) as z:
+        styles = {s.get(_w('styleId')): s for s in etree.fromstring(z.read('word/styles.xml')).iter(_w('style'))}
+    default = next((k for k, s in styles.items() if s.get(_w('type')) == 'paragraph' and s.get(_w('default')) in ('1', 'true')), None)
+
+    def spacing(style_id):
+        out, seen = ({}, set())
+        while style_id in styles and style_id not in seen:
+            seen.add(style_id)
+            el = styles[style_id].find(f"{_w('pPr')}/{_w('spacing')}")
+            for k, v in (el.attrib if el is not None else {}).items():
+                out.setdefault(k, v)
+            based = styles[style_id].find(_w('basedOn'))
+            style_id = based.get(_w('val')) if based is not None else None
+        return out
+
+    def change(root):
+        for tbl in list(root.iter(_w('tbl'))):
+            nxt = tbl.getnext()
+            if nxt is not None and nxt.tag == _w('tbl'):
+                tbl.addnext(etree.fromstring(f'<w:p xmlns:w="{W}"><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>'))
+            style = tbl.find(f"{_w('tblPr')}/{_w('tblStyle')}")
+            wanted = spacing(style.get(_w('val'))) if style is not None else {}
+            if not wanted:
+                continue
+            for p in tbl.iter(_w('p')):
+                if next((a for a in p.iterancestors() if a.tag in (_w('tbl'), _w('txbxContent')))) is not tbl:
+                    continue
+                ppr = p.find(_w('pPr'))
+                if ppr is None:
+                    ppr = etree.Element(_w('pPr'))
+                    p.insert(0, ppr)
+                named = ppr.find(_w('pStyle'))
+                own = spacing(named.get(_w('val')) if named is not None else default)
+                el = ppr.find(_w('spacing'))
+                have = dict(el.attrib) if el is not None else {}
+                add = {k: v for k, v in wanted.items() if k not in have and k not in own}
+                if add:
+                    _put_spacing(ppr, add)
+    return change
+
+def _blank_first_footers(path):
+    rel, part = ('rIdDocPilotBlank', 'footerDocPilotBlank.xml')
+    r_ns = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    with zipfile.ZipFile(path) as z:
+        parts = [(i, z.read(i)) for i in z.infolist()]
+    data = {i.filename: d for i, d in parts}
+    root = etree.fromstring(data['word/document.xml'])
+    touched = False
+    for sect in root.iter(_w('sectPr')):
+        if any((f.get(_w('type')) == 'first' for f in sect.findall(_w('footerReference')))):
+            break
+        title = sect.find(_w('titlePg'))
+        if title is None or title.get(_w('val')) in ('0', 'false', 'off'):
+            continue
+        ref = etree.Element(_w('footerReference'))
+        ref.set(_w('type'), 'first')
+        ref.set(f'{{{r_ns}}}id', rel)
+        sect.insert(sum((1 for c in sect if c.tag in (_w('headerReference'), _w('footerReference')))), ref)
+        touched = True
+        break
+    if not touched:
+        return
+    data['word/document.xml'] = etree.tostring(root, xml_declaration=True, encoding='UTF-8', standalone=True)
+    data['word/_rels/document.xml.rels'] = data['word/_rels/document.xml.rels'].replace(b'</Relationships>', f'<Relationship Id="{rel}" Type="{r_ns}/footer" Target="{part}"/></Relationships>'.encode())
+    data['[Content_Types].xml'] = data['[Content_Types].xml'].replace(b'</Types>', f'<Override PartName="/word/{part}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>'.encode())
+    data['word/' + part] = f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="{W}"><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p></w:ftr>'.encode()
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+        for name_, d in data.items():
+            z.writestr(name_, d)
+
 def _rewrite(src, dst, *changes):
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zout:
         for item in zin.infolist():
@@ -128,7 +208,8 @@ def _run_libreoffice(src, pdf):
     stage = tempfile.mkdtemp(prefix='docpilot_lo_job_')
     try:
         inside = os.path.join(stage, 'in.docx')
-        _rewrite(src, inside, _mirror_complex, _swap_missing_fonts)
+        _rewrite(src, inside, _mirror_complex, _swap_missing_fonts, _table_spacing(src))
+        _blank_first_footers(inside)
         try:
             r = subprocess.run([exe, '-env:UserInstallation=' + _lo_profile(), '--headless', '--norestore', '--convert-to', _FILTER, '--outdir', stage, inside], capture_output=True, text=True, errors='replace', timeout=BUSY)
         except subprocess.TimeoutExpired:
